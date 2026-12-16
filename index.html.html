@@ -55,6 +55,12 @@
     #sources.closed .list { display: none; }
     #micDot { position: absolute; left: 50%; top: 10px; transform: translateX(-50%); z-index: 103; display: none;
       background: rgba(255,51,102,0.85); color: #fff; padding: 4px 12px; border-radius: 14px; font-size: 13px; animation: pulse 1s infinite; }
+    #qrOverlay { position: fixed; inset: 0; z-index: 200; background: rgba(0,0,0,0.92); display: none; align-items: center; justify-content: center; }
+    #qrOverlay .box { background: #111; border: 1px solid #00ffcc; border-radius: 10px; padding: 18px; max-width: 360px; text-align: center; font-size: 14px; color: #ddd; }
+    #qrOverlay #qrCode { background: #fff; padding: 12px; display: inline-block; margin: 10px 0; border-radius: 6px; }
+    #qrOverlay #qrCode img, #qrOverlay #qrCode canvas { display: block; }
+    #qrOverlay .warn { color: #ffcc00; font-size: 12px; margin-top: 8px; }
+    #qrOverlay p { margin-top: 6px; line-height: 1.4; }
     #subtitles .choice { width: auto; margin: 10px 4px 0; padding: 8px 12px; font-size: 15px; }
     /* Avataras (žmogaus nuotrauka) */
     .avatar-img {
@@ -136,6 +142,7 @@
     <label>Groq raktas (nebūtinas, nemokamas – daugiau užklausų ir paieška):</label>
     <input type="password" id="groqKey" placeholder="Įklijuokite gsk_... raktą iš console.groq.com">
     <div class="row"><input type="checkbox" id="rememberKey"><span>Įsiminti raktus šioje naršyklėje</span></div>
+    <button id="qrBtn" class="secondary">📲 Perkelti raktus į telefoną (QR kodas)</button>
 
     <label>Modelis:</label>
     <input type="text" id="modelInput" list="modelList" value="gemini-3.5-flash-lite">
@@ -174,6 +181,15 @@
   <div id="subtitles">Titrai pasirodys čia...</div>
   <div id="sources"></div>
   <div id="micDot">🎙️ Klausausi</div>
+  <div id="qrOverlay">
+    <div class="box">
+      <h2>📲 Nufotografuokite telefono kamera</h2>
+      <div id="qrCode"></div>
+      <p>Atidarykite iPhone <b>Kamerą</b>, nukreipkite į kodą ir paspauskite pasirodžiusią nuorodą. Programa telefone atsidarys jau su raktais.</p>
+      <p class="warn">⚠️ Šiame kode yra jūsų raktai – nerodykite jo kitiems ir nedarykite ekrano nuotraukos.</p>
+      <button id="qrClose">Uždaryti</button>
+    </div>
+  </div>
 
   <div id="hologram-stage">
     <div id="vp-top" class="viewport"><img class="avatar-img" alt=""></div>
@@ -190,7 +206,8 @@
     //  įkėlus naują failo versiją jie NEDINGSTA.
     // =====================================================================
     const CONFIG = {
-      version: '3.3',
+      version: '3.4',
+      siteUrl: 'https://dsarunas-blip.github.io/holoassist/index.html.html', // jūsų programos adresas internete
       defaultModel: 'gemini-3.5-flash-lite', // greitas, atsako per kelias sekundes
       fallbackModel: 'gemini-3.8-flash',
       // Gemma: nemokamai ~30 užklausų per minutę ir 14 400 per dieną (be interneto paieškos)
@@ -489,6 +506,54 @@
     rememberKey.addEventListener('change', persistKey);
     apiKeyInput.addEventListener('change', persistKey);
     groqKeyInput.addEventListener('change', () => { persistKey(); groqModels = null; });
+
+    // ---------- RAKTŲ PERKĖLIMAS Į TELEFONĄ (QR kodas) ----------
+    function b64url(str) { return btoa(unescape(encodeURIComponent(str))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
+    function unb64url(s) { s = s.replace(/-/g, '+').replace(/_/g, '/'); while (s.length % 4) s += '='; return decodeURIComponent(escape(atob(s))); }
+    // Atidarius nuorodą su #k=... – raktai įrašomi automatiškai, o nuoroda išvaloma
+    (function importKeysFromLink() {
+      const m = location.hash.match(/^#k=([A-Za-z0-9_-]+)/);
+      if (!m) return;
+      try {
+        const d = JSON.parse(unb64url(m[1]));
+        if (d.g) apiKeyInput.value = d.g;
+        if (d.q) groqKeyInput.value = d.q;
+        rememberKey.checked = true; persistKey();
+        try { if (d.n) Object.keys(d.n).forEach(id => localStorage.setItem('holo_name_' + id, d.n[id])); } catch (e) {}
+        setTimeout(() => showSubtitles('✅ Raktai perkelti. Programa paruošta!'), 300);
+      } catch (e) { setTimeout(() => showSubtitles('❌ Nepavyko perskaityti QR kodo duomenų.'), 300); }
+      try { window.history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
+    })();
+    function loadQrLib() {
+      return new Promise((res, rej) => {
+        if (window.QRCode) return res();
+        const sc = document.createElement('script');
+        sc.src = 'https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js';
+        sc.onload = () => res(); sc.onerror = () => rej(new Error('QR biblioteka neįsikėlė'));
+        document.head.appendChild(sc);
+      });
+    }
+    document.getElementById('qrBtn').addEventListener('click', async () => {
+      const g = apiKeyInput.value.trim(), q = groqKeyInput.value.trim();
+      if (!g && !q) { showSubtitles('⚠️ Pirmiausia įveskite raktus šiame kompiuteryje.'); return; }
+      const names = {};
+      try { ['male', 'female'].forEach(id => { const v = localStorage.getItem('holo_name_' + id); if (v) names[id] = v; }); } catch (e) {}
+      const base = location.protocol.startsWith('http') ? location.origin + location.pathname : CONFIG.siteUrl;
+      const link = base + '#k=' + b64url(JSON.stringify({ g, q, n: names }));
+      const box = document.getElementById('qrCode');
+      box.innerHTML = '';
+      document.getElementById('qrOverlay').style.display = 'flex';
+      try {
+        await loadQrLib();
+        new QRCode(box, { text: link, width: 260, height: 260, correctLevel: QRCode.CorrectLevel.L });
+      } catch (e) {
+        box.textContent = 'QR kodo sukurti nepavyko (nėra interneto). Atsiųskite šią nuorodą sau: ' + link;
+      }
+    });
+    document.getElementById('qrClose').addEventListener('click', () => {
+      document.getElementById('qrOverlay').style.display = 'none';
+      document.getElementById('qrCode').innerHTML = ''; // kodas ištrinamas iš ekrano
+    });
 
     // ---------- VAIDMENYS: įmontuoti (CONFIG) + jūsų pačių sukurti ----------
     let customRoles = [];
