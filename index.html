@@ -213,7 +213,7 @@
     //  įkėlus naują failo versiją jie NEDINGSTA.
     // =====================================================================
     const CONFIG = {
-      version: '3.6',
+      version: '3.7',
       siteUrl: 'https://dsarunas-blip.github.io/holoassist/index.html.html', // jūsų programos adresas internete
       defaultModel: 'gemini-3.5-flash-lite', // greitas, atsako per kelias sekundes
       fallbackModel: 'gemini-3.8-flash',
@@ -1137,21 +1137,50 @@
       return { voice: any || null, matched: false };
     }
 
+    // iPhone: kalbėjimas leidžiamas tik po pirmo paspaudimo – „atrakiname“ jį pirmu bakstelėjimu
+    let speechUnlocked = false, noVoiceWarned = false;
+    function unlockSpeech() {
+      if (speechUnlocked || !('speechSynthesis' in window)) return;
+      speechUnlocked = true;
+      try { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; window.speechSynthesis.speak(u); } catch (e) {}
+    }
+    document.addEventListener('click', unlockSpeech, true);
+    document.addEventListener('touchend', unlockSpeech, true);
+
     function speakText(text) {
       if (!('speechSynthesis' in window)) return;
       window.speechSynthesis.cancel();
-      // PATAISYTA: vertėjo režime kalba parenkama pagal atsakymą, o ne visada anglų
+      // Vertėjo režime kalba parenkama pagal atsakymą
       const lang = getRole(roleSelect.value).translate ? detectLang(text) : 'lt-LT';
-      const utterance = new SpeechSynthesisUtterance(text.replace(/•/g, ''));
-      utterance.lang = lang;
       const pick = pickVoice(lang);
-      if (pick.voice) utterance.voice = pick.voice;
-      // Jei tinkamos lyties balso nėra – pakeičiame balso aukštį
-      if (!pick.matched && voiceSelect.value === 'auto') utterance.pitch = currentGender() === 'male' ? 0.7 : 1.3;
-      utterance.onstart = () => { isSpeaking = true; };
-      utterance.onend = () => { isSpeaking = false; };
-      utterance.onerror = () => { isSpeaking = false; };
-      window.speechSynthesis.speak(utterance);
+      const clean = text.replace(/•/g, '').trim();
+      if (!clean) return;
+      // iPhone nutraukia ilgus tekstus – skaidome į sakinius (iki ~200 simbolių)
+      const parts = [];
+      (clean.match(/[^.!?\n]+[.!?]*\s*/g) || [clean]).forEach(sn => {
+        const last = parts[parts.length - 1];
+        if (last && (last + sn).length < 200) parts[parts.length - 1] = last + sn; else parts.push(sn);
+      });
+      isSpeaking = true;
+      let started = false;
+      parts.forEach((part, i) => {
+        const u = new SpeechSynthesisUtterance(part);
+        u.lang = lang;
+        if (pick.voice) u.voice = pick.voice;
+        // Jei tinkamos lyties balso nėra – pakeičiame balso aukštį
+        if (!pick.matched && voiceSelect.value === 'auto') u.pitch = currentGender() === 'male' ? 0.7 : 1.3;
+        u.onstart = () => { started = true; isSpeaking = true; };
+        if (i === parts.length - 1) { u.onend = () => { isSpeaking = false; }; }
+        u.onerror = () => { if (i === parts.length - 1) isSpeaking = false; };
+        window.speechSynthesis.speak(u);
+      });
+      // Jei per 4 s balsas neprasidėjo – nelaukiame (kitaip mikrofonas neįsijungtų)
+      setTimeout(() => {
+        if (!started && isSpeaking) {
+          isSpeaking = false;
+          if (!noVoiceWarned) { noVoiceWarned = true; if (!pick.voice) setTimeout(() => showSubtitles(subtitlesDiv.textContent + '\n🔇 Šiame telefone lietuviško balso nėra – atsakymai rodomi tik titruose.'), 0); }
+        }
+      }, 4000);
     }
 
     document.getElementById('voiceTest').addEventListener('click', () => {
@@ -1222,11 +1251,17 @@
     async function getMic() {
       if (micStream && micStream.active) return micStream;
       micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
-      audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
       const src = audioCtx.createMediaStreamSource(micStream);
       analyser = audioCtx.createAnalyser(); analyser.fftSize = 1024;
       src.connect(analyser);
       return micStream;
+    }
+    function releaseMic() {
+      try { micStream && micStream.getTracks().forEach(t => t.stop()); } catch (e) {}
+      micStream = null; analyser = null;
+      try { audioCtx && audioCtx.close(); } catch (e) {}
+      audioCtx = null;
     }
     function level() {
       const buf = new Uint8Array(analyser.fftSize);
@@ -1263,6 +1298,7 @@
       try { recorder.stop(); } catch (e) {}
       await done;
       listening = false;
+      releaseMic(); // iPhone: kol mikrofonas įjungtas, garsas eina į ausinuką – todėl jį išjungiame
       if (stopped || !spoke || lastVoice - spoke < 300) { if (!wantListening) showMic(false); return; } // tik tyla
       showMic(true, '⏳ Atpažįstu...');
       try {
