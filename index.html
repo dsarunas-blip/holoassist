@@ -213,7 +213,7 @@
     //  įkėlus naują failo versiją jie NEDINGSTA.
     // =====================================================================
     const CONFIG = {
-      version: '3.5',
+      version: '3.6',
       siteUrl: 'https://dsarunas-blip.github.io/holoassist/index.html.html', // jūsų programos adresas internete
       defaultModel: 'gemini-3.5-flash-lite', // greitas, atsako per kelias sekundes
       fallbackModel: 'gemini-3.8-flash',
@@ -1167,47 +1167,33 @@
     });
 
     // ---------- BALSAS (įvestis) ----------
+    // Du būdai: 1) naršyklės kalbos atpažinimas (Edge/Chrome kompiuteryje);
+    //           2) Groq Whisper – įrašas siunčiamas į Groq (veikia ir iPhone, supranta lietuviškai).
     const handsFree = document.getElementById('handsFree');
     const micDot = document.getElementById('micDot');
     try { handsFree.checked = localStorage.getItem('holo_handsfree') === '1'; } catch (e) {}
     handsFree.addEventListener('change', () => { try { localStorage.setItem('holo_handsfree', handsFree.checked ? '1' : '0'); } catch (e) {} });
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    let useWhisper = !SpeechRecognition || isIOS;
+    try { if (localStorage.getItem('holo_whisper') === '1') useWhisper = true; } catch (e) {}
+
+    let listening = false;
+    let wantListening = false; // nuolatinis režimas įjungtas vartotojo
+
+    function showMic(on, text) {
+      micDot.style.display = on ? 'block' : 'none';
+      if (text) micDot.textContent = text;
+      micBtn.classList.toggle('recording', on);
+      micBtn.textContent = on ? '🛑 Klausausi... (spauskite, kad sustabdytumėte)' : '🎙️ Pradėti pokalbį balsu';
+    }
+
+    // --- 1 būdas: naršyklės atpažinimas ---
+    let recognition = null;
     if (SpeechRecognition) {
-      const recognition = new SpeechRecognition();
+      recognition = new SpeechRecognition();
       recognition.lang = 'lt-LT';
       recognition.interimResults = false;
-      let listening = false;
-      let wantListening = false; // nuolatinis režimas įjungtas vartotojo
-
-      function showMic(on) {
-        micDot.style.display = on ? 'block' : 'none';
-        micBtn.classList.toggle('recording', on);
-        micBtn.textContent = on ? '🛑 Klausausi... (spauskite, kad sustabdytumėte)' : '🎙️ Pradėti pokalbį balsu';
-      }
-      function startListening() {
-        if (listening || isSpeaking || isThinking) return;
-        recognition.lang = 'lt-LT';
-        try { recognition.start(); listening = true; showMic(true); } catch (e) { /* jau klausosi */ }
-      }
-      function stopAll() {
-        wantListening = false;
-        try { recognition.stop(); } catch (e) {}
-        listening = false; showMic(false);
-      }
-      function toggleListening() {
-        if (wantListening || listening) { stopAll(); showSubtitles('🔇 Klausymas išjungtas.'); return; }
-        if ('speechSynthesis' in window) window.speechSynthesis.cancel();
-        isSpeaking = false;
-        wantListening = handsFree.checked;
-        startListening();
-      }
-
-      micBtn.addEventListener('click', toggleListening);
-      // Paspaudus hologramos ekraną (kai meniu paslėptas) – įjungti / išjungti klausymą
-      document.getElementById('hologram-stage').addEventListener('click', () => {
-        if (uiPanel.classList.contains('hidden') || handsFree.checked) toggleListening();
-      });
-
       recognition.onresult = (event) => {
         const transcript = event.results[0][0].transcript;
         userInput.value = transcript;
@@ -1216,23 +1202,121 @@
       recognition.onend = () => { listening = false; if (!wantListening) showMic(false); };
       recognition.onerror = (event) => {
         listening = false;
-        if (event.error === 'no-speech' || event.error === 'aborted') return; // tyla – tiesiog klausomės toliau
+        if (event.error === 'no-speech' || event.error === 'aborted') return;
+        if (/service-not-allowed|language-not-supported|not-allowed|network/.test(event.error) && groqKeyInput.value.trim()) {
+          // Naršyklė neleidžia – pereiname prie Groq Whisper
+          useWhisper = true;
+          try { localStorage.setItem('holo_whisper', '1'); } catch (e) {}
+          showSubtitles('🔄 Perjungiu kalbos atpažinimą į Groq – bakstelėkite dar kartą ir kalbėkite.');
+          stopAll(); return;
+        }
         stopAll();
-        const msg = event.error === 'not-allowed'
-          ? 'Mikrofonas neleidžiamas. Leiskite jį naršyklės nustatymuose (puslapis turi būti atidarytas per https).'
-          : event.error === 'language-not-supported'
-            ? 'Šis įrenginys neatpažįsta lietuviškos kalbos. Rašykite klausimus arba naudokite klaviatūros diktavimą.'
-            : 'Mikrofono klaida: ' + event.error;
-        showSubtitles(msg);
+        showSubtitles(event.error === 'service-not-allowed' || event.error === 'language-not-supported'
+          ? 'Šis įrenginys neleidžia kalbos atpažinimo naršyklėje. Įveskite Groq raktą – tada mikrofonas veiks per Groq.'
+          : 'Mikrofono klaida: ' + event.error);
       };
-      // Nuolatinis režimas: kai asistentas baigia kalbėti ir galvoti – vėl klausomės
-      setInterval(() => {
-        if (wantListening && handsFree.checked && !listening && !isSpeaking && !isThinking) startListening();
-        if (wantListening && !handsFree.checked && !listening) { wantListening = false; showMic(false); }
-      }, 700);
-    } else {
+    }
+
+    // --- 2 būdas: Groq Whisper (įrašome kalbą, kol nutylate) ---
+    let micStream = null, audioCtx = null, analyser = null, recorder = null;
+    async function getMic() {
+      if (micStream && micStream.active) return micStream;
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+      audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+      const src = audioCtx.createMediaStreamSource(micStream);
+      analyser = audioCtx.createAnalyser(); analyser.fftSize = 1024;
+      src.connect(analyser);
+      return micStream;
+    }
+    function level() {
+      const buf = new Uint8Array(analyser.fftSize);
+      analyser.getByteTimeDomainData(buf);
+      let sum = 0; for (let i = 0; i < buf.length; i++) { const v = (buf[i] - 128) / 128; sum += v * v; }
+      return Math.sqrt(sum / buf.length);
+    }
+    async function whisperListen() {
+      const key = groqKeyInput.value.trim();
+      if (!key) { stopAll(); showSubtitles('⚠️ Kalbėjimui telefone reikia Groq rakto (meniu laukelis „Groq raktas“).'); return; }
+      try { await getMic(); if (audioCtx.state === 'suspended') await audioCtx.resume(); }
+      catch (e) { stopAll(); showSubtitles('❌ Mikrofonas neleidžiamas. Safari: „aA“ → Svetainės nustatymai → Mikrofonas → Leisti.'); return; }
+      listening = true; showMic(true, '🎙️ Klausausi');
+      const mime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/aac'].find(t => window.MediaRecorder && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(t)) || '';
+      const chunks = [];
+      recorder = new MediaRecorder(micStream, mime ? { mimeType: mime } : undefined);
+      recorder.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+      const started = Date.now(); let spoke = 0, lastVoice = 0, stopped = false;
+      // Prisitaikantis slenkstis: pirmas 0,4 s matuojame aplinkos triukšmą
+      let noise = 0, noiseN = 0, thr = 0.02;
+      const done = new Promise(res => { recorder.onstop = res; });
+      recorder.start(250);
+      // Tylos stebėjimas: baigiame po 1,3 s tylos (arba po 15 s), jei buvo kalbama
+      await new Promise(res => {
+        const iv = setInterval(() => {
+          if (!listening) { clearInterval(iv); stopped = true; return res(); }
+          const lv = level(), now = Date.now();
+          if (now - started < 400) { noise += lv; noiseN++; thr = Math.max(0.012, (noise / noiseN) * 2.5 + 0.005); return; }
+          if (lv > thr) { if (!spoke) spoke = now; lastVoice = now; }
+          const long = now - started > 15000, silentAfter = spoke && now - lastVoice > 1300, nothing = !spoke && now - started > 8000;
+          if (long || silentAfter || nothing) { clearInterval(iv); res(); }
+        }, 100);
+      });
+      try { recorder.stop(); } catch (e) {}
+      await done;
+      listening = false;
+      if (stopped || !spoke || lastVoice - spoke < 300) { if (!wantListening) showMic(false); return; } // tik tyla
+      showMic(true, '⏳ Atpažįstu...');
+      try {
+        const blob = new Blob(chunks, { type: recorder.mimeType || mime || 'audio/webm' });
+        const ext = /mp4|aac/.test(blob.type) ? 'm4a' : 'webm';
+        const fd = new FormData();
+        fd.append('file', blob, 'kalba.' + ext);
+        fd.append('model', 'whisper-large-v3-turbo');
+        fd.append('language', 'lt');
+        fd.append('response_format', 'json');
+        const r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', { method: 'POST', headers: { Authorization: 'Bearer ' + key }, body: fd });
+        const d = await r.json();
+        if (!r.ok) throw new Error((d.error && d.error.message) || ('klaida ' + r.status));
+        const t = (d.text || '').trim();
+        if (!wantListening) showMic(false); else showMic(true, '🎙️ Klausausi');
+        if (t.length > 1) { userInput.value = t; askAI(t); }
+      } catch (e) {
+        if (!wantListening) showMic(false);
+        showSubtitles('❌ Kalbos atpažinimo klaida: ' + e.message);
+      }
+    }
+
+    function startListening() {
+      if (listening || isSpeaking || isThinking) return;
+      if (useWhisper || !recognition) { whisperListen(); return; }
+      recognition.lang = 'lt-LT';
+      try { recognition.start(); listening = true; showMic(true, '🎙️ Klausausi'); } catch (e) { /* jau klausosi */ }
+    }
+    function stopAll() {
+      wantListening = false;
+      try { recognition && recognition.stop(); } catch (e) {}
+      listening = false; showMic(false);
+    }
+    function toggleListening() {
+      if (wantListening || listening) { stopAll(); showSubtitles('🔇 Klausymas išjungtas.'); return; }
+      if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+      isSpeaking = false;
+      wantListening = handsFree.checked;
+      startListening();
+    }
+
+    micBtn.addEventListener('click', toggleListening);
+    // Paspaudus hologramos ekraną (kai meniu paslėptas) – įjungti / išjungti klausymą
+    document.getElementById('hologram-stage').addEventListener('click', () => {
+      if (uiPanel.classList.contains('hidden') || handsFree.checked) toggleListening();
+    });
+    // Nuolatinis režimas: kai asistentas baigia kalbėti ir galvoti – vėl klausomės
+    setInterval(() => {
+      if (wantListening && handsFree.checked && !listening && !isSpeaking && !isThinking) startListening();
+      if (wantListening && !handsFree.checked && !listening) { wantListening = false; showMic(false); }
+    }, 700);
+    if (!SpeechRecognition && !(navigator.mediaDevices && window.MediaRecorder)) {
       micBtn.disabled = true;
-      micBtn.textContent = "Naršyklė nepalaiko balso įvesties";
+      micBtn.textContent = 'Naršyklė nepalaiko balso įvesties';
       handsFree.disabled = true;
     }
 
